@@ -2,6 +2,7 @@ const TG = env => (method, body) => fetch(`https://api.telegram.org/bot${env.BOT
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
 }).then(r => r.json());
 const norm = c => typeof c === "string" ? { text: c } : (c || {});
+const normId = v => String(v ?? "").trim();
 const B = (text, callback_data) => ({ text, callback_data });
 const cnTime = n => new Date(n + 8 * 3600000).toISOString().slice(0, 19).replace("T", " ");
 const todayCN = (offset = 0) => cnTime(Date.now() - offset * 86400000).slice(0, 10);
@@ -76,6 +77,7 @@ function parseRows(text, entities = []) {
       else if (value.startsWith("box:") && value.length > 4) btn.action = "box:" + value.slice(4);
       else if (/^(edit|reply):.+/.test(value)) btn.action = value;
       else if (value.startsWith("notify:") && value.length > 7) btn.action = value;
+      else if (/^(claim|done|tpl):.+/.test(value)) btn.action = value;
       else return null;
       if (btn.action && new TextEncoder().encode(btn.action).length > 64) return null;
       row.push(btn);
@@ -102,7 +104,7 @@ const userTag = u => {
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url), api = TG(env);
     if (url.pathname === "/setup" && url.searchParams.get("key") === env.SECRET) {
       return Response.json(await api("setWebhook", {
@@ -111,25 +113,69 @@ export default {
         allowed_updates: ["message", "callback_query", "channel_post"]
       }));
     }
-    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.SECRET) return new Response("ok");
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.SECRET) {
+      return new Response("unauthorized", { status: 401 });
+    }
 
-    const update = await request.json();
+    let update;
+    try {
+      update = await request.json();
+    } catch {
+      return new Response("bad_json", { status: 400 });
+    }
+
+    const ok = new Response("ok");
+    if (update.update_id) {
+      const dedupKey = `dedup:${update.update_id}`;
+      if (await env.KV.get(dedupKey)) return ok;
+      const putDedup = env.KV.put(dedupKey, "1", { expirationTtl: 600 });
+      if (ctx?.waitUntil) ctx.waitUntil(putDedup);
+      else await putDedup;
+    }
+
     const cb = update.callback_query;
     const msg = cb ? cb.message : (update.message || update.channel_post);
-    const ok = new Response("ok");
     if (!msg) return ok;
 
-    const chat = String(msg.chat.id);
+    const chat = normId(msg.chat.id);
     const text = cb ? "" : (msg.text || "");
     const say = (t, kb) => api("sendMessage", { chat_id: chat, text: t, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
-    const cfg = { welcome: "你好，欢迎！请直接发送你的问题。", kw: {}, admins: [], ...(await env.KV.get("cfg", "json")) };
-    const welcome = { ...norm(cfg.welcome), rows: cfg.welcome.rows || cfg.buttons || [] };
-    const owners = String(env.ADMIN_ID).split(/[,，]/).map(s => s.trim()).filter(Boolean);
-    const admins = [...new Set([...owners, ...cfg.admins])];
-    const save = () => env.KV.put("cfg", JSON.stringify(cfg));
+    const rawCfg = (await env.KV.get("cfg", "json")) || {};
+    const cfg = {
+      welcome: "你好，欢迎！请直接发送你的问题。",
+      kw: {},
+      admins: [],
+      tpl: {
+        greet: "您好，请问有什么可以帮您？",
+        wait: "正在为您核实，请稍等片刻。",
+        done: "本次问题已处理完成，如还有需要请随时留言。"
+      },
+      ...rawCfg
+    };
+    const welcome = { ...norm(cfg.welcome), rows: cfg.welcome?.rows || cfg.buttons || [] };
+    const owners = String(env.ADMIN_ID || "").split(/[,，\s]+/).map(normId).filter(Boolean);
+    const cfgAdmins = Array.isArray(cfg.admins) ? cfg.admins.map(normId).filter(Boolean) : [];
+    const admins = [...new Set([...owners, ...cfgAdmins])];
+    const isAdmin = id => admins.includes(normId(id));
+    const save = async () => {
+      const latest = (await env.KV.get("cfg", "json")) || {};
+      const mergedAdmins = [...new Set([
+        ...(Array.isArray(latest.admins) ? latest.admins.map(normId).filter(Boolean) : []),
+        ...cfgAdmins,
+        ...(Array.isArray(cfg.admins) ? cfg.admins.map(normId).filter(Boolean) : [])
+      ])];
+      const next = {
+        ...latest,
+        ...cfg,
+        admins: mergedAdmins
+      };
+      delete next.buttons;
+      await env.KV.put("cfg", JSON.stringify(next));
+    };
     const getG = id => env.KV.get("g:" + id, "json");
     const putG = (id, g) => env.KV.put("g:" + id, JSON.stringify(g));
     const actor = cb ? cb.from : msg.from;
+    const actorId = normId(actor?.id);
 
     // 只替换管理员自己写进文本的变量
     const render = (content, user = actor) => {
@@ -190,26 +236,22 @@ export default {
       }
     };
 
-    // 转发客户消息给管理员（优先 forwardMessage 带转发来源，失败则用 copyMessage），并附带用户名卡片方便回复
+    // 纯净转发客户消息给管理员（不附带额外信息卡片），并记录 KV 路由映射
     const forwardToAdmins = async (m, user) => {
       let sent = false;
-      const isBan = await env.KV.get("ban:" + user.id);
-      const infoText = `📩 收到客户消息\n客户：${userTag(user)}\n时间：${cnTime(Date.now())}（北京时间）\n\n直接回复此消息或下方消息即可回复客户`;
-      const kb = {
-        inline_keyboard: [
-          [B("来自：" + (user?.first_name || "用户"), String(user.id))],
-          [B(isBan ? "已拉黑（发 /unban 解除）" : "发 /ban 拉黑", "noop")]
-        ]
-      };
       for (const a of admins) {
         const f = await api("forwardMessage", { chat_id: a, from_chat_id: chat, message_id: m.message_id });
-        const r = await api("sendMessage", {
-          chat_id: a,
-          text: infoText,
-          reply_to_message_id: f.ok ? f.result.message_id : undefined,
-          reply_markup: kb
-        });
-        if (f.ok || r.ok) sent = true;
+        const targetMsgId = f.ok ? f.result?.message_id : null;
+        if (f.ok && targetMsgId) {
+          await env.KV.put(`fwd:${a}:${targetMsgId}`, String(user.id), { expirationTtl: 86400 * 7 });
+          sent = true;
+        } else {
+          const c = await api("copyMessage", { chat_id: a, from_chat_id: chat, message_id: m.message_id });
+          if (c.ok && c.result?.message_id) {
+            await env.KV.put(`fwd:${a}:${c.result.message_id}`, String(user.id), { expirationTtl: 86400 * 7 });
+            sent = true;
+          }
+        }
       }
       return sent;
     };
@@ -219,8 +261,58 @@ export default {
       if (!fresh) menuId ??= Number(await env.KV.get("menu:" + chat)) || null;
       const r = await send(api, chat, { text: t, entities, rows: kb }, true, fresh ? null : menuId);
       const id = r.result?.message_id || menuId;
-      if (id && admins.includes(chat)) await env.KV.put("menu:" + chat, String(id));
+      if (id && isAdmin(chat)) await env.KV.put("menu:" + chat, String(id));
     };
+
+    // 客服协作快捷按钮（认领 / 已处理 / 快捷话术 / 拉黑切换）
+    if (cb && /^(claim|done|ban|tpl):/.test(cb.data || "")) {
+      if (!isAdmin(actorId)) {
+        await api("answerCallbackQuery", { callback_query_id: cb.id, text: "无权限操作", show_alert: true });
+        return ok;
+      }
+      const d = cb.data;
+      if (/^(claim|done|ban):(\d+)$/.test(d)) {
+        const [, kind, uid] = d.match(/^(claim|done|ban):(\d+)$/);
+        if (kind === "ban") {
+          const isBan = await env.KV.get("ban:" + uid);
+          if (isBan) {
+            await env.KV.delete("ban:" + uid);
+            await api("answerCallbackQuery", { callback_query_id: cb.id, text: "已解除拉黑", show_alert: false });
+          } else {
+            await env.KV.put("ban:" + uid, "1");
+            await api("answerCallbackQuery", { callback_query_id: cb.id, text: "已拉黑客户", show_alert: false });
+          }
+          return ok;
+        }
+        const key = `${kind}:${uid}`;
+        const cur = await env.KV.get(key, "json");
+        if (kind === "claim" && cur && cur.by !== actorId) {
+          await api("answerCallbackQuery", { callback_query_id: cb.id, text: `已被 ${cur.name || cur.by} 认领`, show_alert: true });
+          return ok;
+        }
+        await env.KV.put(key, JSON.stringify({ by: actorId, name: actor?.first_name || actorId, at: Date.now() }), { expirationTtl: 86400 * 7 });
+        await api("answerCallbackQuery", { callback_query_id: cb.id, text: kind === "claim" ? "已认领" : "已标记处理", show_alert: false });
+        return ok;
+      }
+      if (d.startsWith("tpl:")) {
+        const name = d.slice(4);
+        const tplText = cfg.tpl?.[name];
+        if (!tplText) {
+          await api("answerCallbackQuery", { callback_query_id: cb.id, text: "话术不存在", show_alert: true });
+          return ok;
+        }
+        const replyMsgId = msg.reply_to_message?.message_id || msg.message_id;
+        const target = await env.KV.get(`fwd:${chat}:${replyMsgId}`);
+        if (target) {
+          await api("sendMessage", { chat_id: target, text: tplText });
+          await api("answerCallbackQuery", { callback_query_id: cb.id, text: "已发送快捷话术", show_alert: false });
+        } else {
+          await say("快捷话术（" + name + "）：\n" + tplText);
+          await api("answerCallbackQuery", { callback_query_id: cb.id, text: "已输出话术", show_alert: false });
+        }
+        return ok;
+      }
+    }
 
     // 客户可点的按钮
     if (cb && /^(box:|edit:|reply:|notify:|cancelmsg$|welcome$|noop$)/.test(cb.data || "")) {
@@ -232,7 +324,7 @@ export default {
 
       // 记录客户点了哪个按钮（只要不是管理员自己点菜单）
       const clickedText = findBtnText(msg.reply_markup?.inline_keyboard, d);
-      if (priv && !admins.includes(String(cb.from.id)) && d !== "cancelmsg") {
+      if (priv && !isAdmin(cb.from.id) && d !== "cancelmsg") {
         await notifyAdminsClick(clickedText, cb.from, d);
       }
 
@@ -244,7 +336,7 @@ export default {
         if (!priv) await answer("请私聊机器人使用");
         else { await answer("", false); await send(api, chat, render(welcome, cb.from), true); }
       } else if (d === "cancelmsg") {
-        if (!priv && !admins.includes(String(cb.from.id))) await answer("只有管理员能删除");
+        if (!priv && !isAdmin(cb.from.id)) await answer("只有管理员能删除");
         else { await answer("", false); await api("deleteMessage", { chat_id: chat, message_id: msg.message_id }); }
       } else {
         const i = d.indexOf(":"), mode = d.slice(0, i);
@@ -261,8 +353,8 @@ export default {
     if (msg.chat.type !== "private") {
       const cmd = text.split("@")[0];
       const isChannel = msg.chat.type === "channel";
-      const from = isChannel ? null : String(update.message?.from?.id);
-      if (cmd === "/bind" && (isChannel || admins.includes(from))) {
+      const from = isChannel ? null : normId(update.message?.from?.id);
+      if (cmd === "/bind" && (isChannel || isAdmin(from))) {
         await putG(chat, { ...(await getG(chat)), title: msg.chat.title || chat, isChannel });
         await say("绑定成功，请私聊机器人发 /start 管理");
       } else if (!isChannel && text) {
@@ -277,7 +369,8 @@ export default {
     const home = (note = "") => show((note ? note + "\n\n" : "") + "客服管理面板", [
       [B("欢迎语", "w"), B("自动回复", "r")],
       [B("广播消息", "bc"), B("用户统计", "stats")],
-      [B("群组/频道(定时)", "g"), B("管理员", "a")]
+      [B("群组/频道(定时)", "g"), B("管理员", "a")],
+      [B("快捷话术", "tpl_menu"), B("协作状态", "ops_help")]
     ]);
     const editor = (title, id, extra = []) => show(title, [
       [B("编辑文本", id + ":t"), B("编辑按钮", id + ":b")],
@@ -313,14 +406,32 @@ export default {
 
     // 管理员按钮回调
     if (cb) {
+      if (!isAdmin(chat) || !isAdmin(actorId)) {
+        await api("answerCallbackQuery", {
+          callback_query_id: cb.id,
+          text: "无管理面板权限，请联系主管理员确认 ID",
+          show_alert: true
+        });
+        return ok;
+      }
       await api("answerCallbackQuery", { callback_query_id: cb.id });
-      if (!admins.includes(chat)) return ok;
       const d = cb.data, [type, id, act] = d.split(":");
       await env.KV.delete("st:" + chat);
 
       if (/^\d+$/.test(d)) await say("客户ID：" + d);
       else if (d === "home") await home();
-      else if (d === "w") await editor("欢迎语", "w:0");
+      else if (d === "tpl_menu") {
+        const entries = Object.entries(cfg.tpl || {});
+        const kb = entries.map(([k, v]) => [B(`${k}: ${String(v).slice(0, 18)}`, "tpl_edit:" + k)]);
+        kb.push([B("➕ 新增/修改话术", "tpl_add")], [B("返回", "home")]);
+        await show("快捷话术管理（格式：名称:内容）", kb);
+      } else if (d === "tpl_add") await ask("tpl_add", "请发送快捷话术，格式：\n名称:回复内容\n例如：greet:您好，有什么可以帮您？");
+      else if (d.startsWith("tpl_edit:")) {
+        const name = d.slice(9);
+        await ask("tpl_set:" + name, `当前 ${name}：\n${cfg.tpl?.[name] || "无"}\n\n请发送新内容（发 off 删除）：`);
+      } else if (d === "ops_help") {
+        await show("协作功能说明\n\n• 转发消息已去掉额外卡片，直接回复转发消息即可回客户\n• 按钮前缀支持：claim:<id> 认领、done:<id> 已处理、ban:<id> 拉黑切换、tpl:<名称> 快捷话术", [[B("返回", "home")]]);
+      } else if (d === "w") await editor("欢迎语", "w:0");
       else if (d === "r") await show("自动回复", [...keys.map((k, i) => [B(k, "k:" + i)]), [B("➕ 添加关键词", "ra")], [B("返回", "home")]]);
       else if (d === "ra") await ask("ra", "请发送关键词");
       else if (d === "bc") await ask("bc", ASK.bc);
@@ -335,7 +446,7 @@ export default {
         }
         await show(rows.length ? "选择群组/频道" : "先把机器人拉进群/频道设为管理员，再发送 /bind", [...rows, [B("返回", "home")]]);
       } else if (d === "a") {
-        if (!owners.includes(chat)) await show("只有主管理员能改", [[B("返回", "home")]]);
+        if (!owners.includes(actorId)) await show("只有主管理员能改", [[B("返回", "home")]]);
         else await ask("a", "当前管理员：\n" + admins.join("\n") + "\n\n让对方给机器人发 /id，把数字发给我即添加；已有的再发一次即移除");
       } else if (type === "k" && keys[id] !== undefined) {
         if (!act) await rule(id);
@@ -360,9 +471,12 @@ export default {
     if (text === "/id") { await say("你的ID：" + chat); return ok; }
 
     // 管理员发消息处理
-    if (admins.includes(chat)) {
-      const target = msg.reply_to_message?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data;
-      if (target && /^\d+$/.test(target)) {
+    if (isAdmin(chat)) {
+      const replyMsgId = msg.reply_to_message?.message_id;
+      const kvTarget = replyMsgId ? await env.KV.get(`fwd:${chat}:${replyMsgId}`) : null;
+      const btnTarget = msg.reply_to_message?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data;
+      const target = kvTarget || (/^\d+$/.test(btnTarget || "") ? btnTarget : null);
+      if (target) {
         if (text === "/ban") { await env.KV.put("ban:" + target, "1"); await say("已拉黑客户：" + target); }
         else if (text === "/unban") { await env.KV.delete("ban:" + target); await say("已解除拉黑：" + target); }
         else {
@@ -398,6 +512,25 @@ export default {
         return ok;
       }
 
+      if (state === "tpl_add") {
+        const idx = text.search(/[:：]/);
+        const name = idx > 0 ? text.slice(0, idx).trim() : "";
+        const val = idx > 0 ? text.slice(idx + 1).trim() : "";
+        if (!name || !val) { await say("格式不对，请发：名称:内容"); return ok; }
+        cfg.tpl = { ...(cfg.tpl || {}), [name]: val };
+        await save(); await finish(); await home("已保存话术：" + name);
+        return ok;
+      }
+
+      if (state.startsWith("tpl_set:")) {
+        const name = state.slice(8);
+        cfg.tpl = { ...(cfg.tpl || {}) };
+        if (text.trim() === "off") delete cfg.tpl[name];
+        else cfg.tpl[name] = text;
+        await save(); await finish(); await home(text.trim() === "off" ? "已删除话术" : "已更新话术");
+        return ok;
+      }
+
       if (act === "s") {
         const r = await api("copyMessage", { chat_id: id, from_chat_id: chat, message_id: msg.message_id });
         await finish();
@@ -427,11 +560,11 @@ export default {
         cfg.kw[k] = norm(cfg.kw[k]); await save(); await finish();
         await rule(Object.keys(cfg.kw).indexOf(k));
       } else if (state === "a") {
-        const t = text.trim();
+        const t = normId(text);
         if (!/^\d+$/.test(t)) await say("请发纯数字ID");
         else {
-          const had = cfg.admins.includes(t);
-          cfg.admins = had ? cfg.admins.filter(x => x !== t) : [...cfg.admins, t];
+          const had = cfgAdmins.includes(t);
+          cfg.admins = [...new Set(had ? cfgAdmins.filter(x => x !== t) : [...cfgAdmins, t])];
           await save(); await finish(); await home(had ? "已移除" : "已添加");
         }
       } else if (type === "w") {
